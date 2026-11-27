@@ -16,11 +16,13 @@ limitations under the License.
 #include "../extfs.h"
 #include <fcntl.h>
 #include <unistd.h>
+#include <string>
 #include <vector>
 #include <ext2fs/ext2_fs.h>
 #include <ext2fs/ext2fs.h>
 #include <photon/photon.h>
 #include <photon/fs/localfs.h>
+#include <photon/fs/forwardfs.h>
 #include <photon/common/alog.h>
 #include <photon/common/utility.h>
 #include <photon/common/uuid4.h>
@@ -342,6 +344,209 @@ TEST_F(ExtfsFsckTest, image_is_still_usable) {
     ASSERT_NE(nullptr, again);
     EXPECT_EQ(5, again->pwrite("hello", 5, 0));
     delete again;
+}
+
+// 无组描述符校验和的镜像，不能依赖校验和修复顺带将超级块标脏。
+class ExtfsFsckNoCsumTest : public ::testing::Test {
+protected:
+    const char *image_path = "/tmp/extfs_fsck_nocsum_test.img";
+    photon::fs::IFile *image = nullptr;
+    ext2_ino_t keeper = 0;
+
+    void SetUp() override {
+        image = photon::fs::open_localfile_adaptor(image_path, O_RDWR | O_CREAT | O_TRUNC,
+                                                  0644, 0);
+        ASSERT_NE(nullptr, image);
+        ASSERT_EQ(0, image->ftruncate(IMAGE_SIZE));
+        ASSERT_EQ(0, photon::fs::make_extfs(image));
+        {
+            auto extfs = photon::fs::new_extfs(image, false);
+            ASSERT_NE(nullptr, extfs);
+            DEFER(delete extfs);
+            auto file = extfs->creat("/keeper", 0644);
+            ASSERT_NE(nullptr, file);
+            DEFER(delete file);
+            ASSERT_EQ(7, file->pwrite("keeper\n", 7, 0));
+            struct stat st;
+            ASSERT_EQ(0, extfs->stat("/keeper", &st));
+            keeper = st.st_ino;
+        }
+        auto fs = open_raw(image);
+        ASSERT_NE(nullptr, fs);
+        DEFER(ext2fs_close_free(&fs));
+        ASSERT_FALSE(ext2fs_has_group_desc_csum(fs));
+    }
+
+    void TearDown() override {
+        delete image;
+        ::unlink(image_path);
+    }
+
+    void clear_uuid() {
+        auto fs = open_raw(image);
+        ASSERT_NE(nullptr, fs);
+        DEFER(ext2fs_close_free(&fs));
+        memset(fs->super->s_uuid, 0, sizeof(fs->super->s_uuid));
+        ext2fs_mark_super_dirty(fs);
+    }
+
+    void expect_uuid(const char *value) {
+        uuid4_t expected;
+        uuid4_string_t str;
+        snprintf(str, sizeof(str), "%s", value);
+        ASSERT_EQ(0, uuid4_parse(str, expected));
+        auto fs = open_raw(image);
+        ASSERT_NE(nullptr, fs);
+        DEFER(ext2fs_close_free(&fs));
+        EXPECT_EQ(0, memcmp(fs->super->s_uuid, expected, sizeof(expected)));
+    }
+};
+
+class CapturedLog : public ILogOutput {
+    ILogOutput *saved = log_output;
+public:
+    std::string text;
+    CapturedLog() { set_log_output(this); }
+    ~CapturedLog() { set_log_output(saved); }
+    void write(int, const char *begin, const char *end) override { text.append(begin, end); }
+    int get_log_file_fd() override { return -1; }
+    uint64_t set_throttle(uint64_t) override { return -1ULL; }
+    uint64_t get_throttle() override { return -1ULL; }
+    void destruct() override {}
+};
+
+// 格式化和数据准备不注入故障，只跟踪 fsck 的写入及最终同步。
+class FsckFailingFile : public photon::fs::ForwardFileBase<photon::fs::IFile> {
+public:
+    explicit FsckFailingFile(photon::fs::IFile *file) : ForwardFileBase(file) {}
+    bool fail_writes = false;
+    unsigned fail_sync_at = 0;
+    int sync_errno = EIO;
+    unsigned writes = 0;
+    unsigned syncs = 0;
+    std::string events;
+
+    ssize_t pwrite(const void *buf, size_t count, off_t offset) override {
+        ++writes;
+        events += 'W';
+        if (fail_writes) {
+            errno = EIO;
+            return -1;
+        }
+        return m_file->pwrite(buf, count, offset);
+    }
+    int fdatasync() override {
+        events += 'S';
+        if (++syncs == fail_sync_at) {
+            errno = sync_errno;
+            return -1;
+        }
+        return m_file->fdatasync();
+    }
+};
+
+static photon::fs::ExtfsFsckOptions uuid_only_options() {
+    photon::fs::ExtfsFsckOptions opt;
+    opt.fix_dtime = false;
+    opt.fix_free_counts = false;
+    opt.force_uuid = true;
+    opt.uuid = "12345678-1234-4321-8765-123456789abc";
+    return opt;
+}
+
+TEST_F(ExtfsFsckNoCsumTest, uuid_reaches_the_disk_without_group_desc_csum) {
+    ASSERT_NO_FATAL_FAILURE(clear_uuid());
+    auto opt = uuid_only_options();
+    opt.force_uuid = false;
+    opt.uuid = nullptr;
+    ASSERT_EQ(0, photon::fs::fsck_extfs(image, opt));
+    ASSERT_NO_FATAL_FAILURE(expect_uuid(DEFAULT_UUID_STR));
+}
+
+TEST_F(ExtfsFsckNoCsumTest, forced_uuid_reaches_the_disk) {
+    auto opt = uuid_only_options();
+    ASSERT_EQ(0, photon::fs::fsck_extfs(image, opt));
+    ASSERT_NO_FATAL_FAILURE(expect_uuid(opt.uuid));
+}
+
+TEST_F(ExtfsFsckNoCsumTest, close_write_failure_is_reported) {
+    FsckFailingFile failing(image);
+    failing.fail_writes = true;
+    CapturedLog captured;
+    EXPECT_EQ(-1, photon::fs::fsck_extfs(&failing, uuid_only_options()));
+    EXPECT_EQ(EIO, errno);
+    EXPECT_GT(failing.writes, 0u);
+    EXPECT_EQ(std::string::npos, captured.text.find("extfs fsck done"));
+}
+
+TEST_F(ExtfsFsckNoCsumTest, close_and_final_flush_failures_are_reported) {
+    // 覆盖主超级块写入前、写入后，以及 fsck 最终同步三个失败位置。
+    for (unsigned fail_at : {1u, 2u, 3u}) {
+        SCOPED_TRACE(fail_at);
+        ASSERT_NO_FATAL_FAILURE(clear_uuid());
+        FsckFailingFile failing(image);
+        failing.fail_sync_at = fail_at;
+        CapturedLog captured;
+        EXPECT_EQ(-1, photon::fs::fsck_extfs(&failing, uuid_only_options()));
+        EXPECT_EQ(EIO, errno);
+        EXPECT_EQ(fail_at, failing.syncs);
+        EXPECT_EQ(std::string::npos, captured.text.find("extfs fsck done"));
+    }
+}
+
+TEST_F(ExtfsFsckNoCsumTest, inode_only_repair_flush_failure_is_reported) {
+    ASSERT_NO_FATAL_FAILURE(set_dtime(image, keeper, 123456));
+    FsckFailingFile failing(image);
+    failing.fail_sync_at = 1;
+    failing.sync_errno = ENOSPC;
+    auto opt = uuid_only_options();
+    opt.fix_uuid = false;
+    opt.fix_dtime = true;
+    CapturedLog captured;
+    EXPECT_EQ(-1, photon::fs::fsck_extfs(&failing, opt));
+    EXPECT_EQ(ENOSPC, errno);
+    EXPECT_GT(failing.writes, 0u);
+    EXPECT_EQ(1u, failing.syncs);
+    EXPECT_EQ(std::string::npos, captured.text.find("extfs fsck done"));
+}
+
+TEST_F(ExtfsFsckNoCsumTest, successful_repair_syncs_after_last_write) {
+    FsckFailingFile tracked(image);
+    auto opt = uuid_only_options();
+    CapturedLog captured;
+    ASSERT_EQ(0, photon::fs::fsck_extfs(&tracked, opt));
+    EXPECT_GT(tracked.writes, 0u);
+    EXPECT_GT(tracked.syncs, 0u);
+    ASSERT_FALSE(tracked.events.empty());
+    EXPECT_EQ('S', tracked.events.back());
+    EXPECT_NE(std::string::npos, captured.text.find("extfs fsck done"));
+    ASSERT_NO_FATAL_FAILURE(expect_uuid(opt.uuid));
+}
+
+TEST_F(ExtfsFsckNoCsumTest, dry_run_neither_writes_nor_syncs) {
+    ASSERT_NO_FATAL_FAILURE(clear_uuid());
+    ASSERT_NO_FATAL_FAILURE(set_dtime(image, keeper, 123456));
+    FsckFailingFile tracked(image);
+    auto opt = uuid_only_options();
+    opt.fix_dtime = true;
+    opt.dry_run = true;
+    ASSERT_EQ(0, photon::fs::fsck_extfs(&tracked, opt));
+    EXPECT_EQ(0u, tracked.writes);
+    EXPECT_EQ(0u, tracked.syncs);
+    EXPECT_EQ(123456u, get_dtime(image, keeper));
+    ASSERT_NO_FATAL_FAILURE(expect_uuid("00000000-0000-0000-0000-000000000000"));
+}
+
+TEST_F(ExtfsFsckNoCsumTest, invalid_uuid_keeps_original_error) {
+    auto opt = uuid_only_options();
+    opt.uuid = "invalid-uuid";
+    FsckFailingFile failing(image);
+    failing.fail_writes = true;
+    failing.fail_sync_at = 1;
+    CapturedLog captured;
+    EXPECT_EQ(-1, photon::fs::fsck_extfs(&failing, opt));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(std::string::npos, captured.text.find("extfs fsck done"));
 }
 
 int main(int argc, char **argv) {

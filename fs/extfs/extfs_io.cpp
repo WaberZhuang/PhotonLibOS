@@ -163,6 +163,9 @@ static errcode_t extfs_write_blk64(io_channel channel, unsigned long long block,
 }
 
 static errcode_t extfs_flush(io_channel channel) {
+    // libext2fs 依赖超级块写入前后的同步；后端可能还包含写回缓存。
+    auto file = reinterpret_cast<photon::fs::IFile *>(channel->reserved[0]);
+    if (file->fdatasync() < 0) return errno ? errno : EIO;
     return 0;
 }
 

@@ -338,6 +338,8 @@ static int fsck_uuid(ext2_filsys fs, const ExtfsFsckOptions &opt, FsckStats *rpt
     // were built with the old one: it must be left alone
     ext2fs_init_csum_seed(fs);
     rpt->uuid_changed = true;
+    // UUID 属于超级块，不能依赖其他修复或组描述符校验和处理将其标脏。
+    ext2fs_mark_super_dirty(fs);
     if (opt.sync_journal_uuid) return sync_journal_uuid(fs, opt, rpt);
     return 0;
 }
@@ -417,7 +419,14 @@ int fsck_extfs(photon::fs::IFile *file, const ExtfsFsckOptions &opt) {
                            0, 0, manager, &fs);
     }
     if (err) LOG_ERROR_RETURN(EIO, -1, "failed to open the image, err=`", err);
-    DEFER(ext2fs_close_free(&fs));
+    DEFER({
+        if (fs) {
+            // 错误路径仍释放资源，但不能覆盖已确定的失败原因。
+            int saved_errno = errno;
+            ext2fs_close_free(&fs);
+            errno = saved_errno;
+        }
+    });
 
     fs->default_bitmap_type = EXT2FS_BMAP64_RBTREE;
     // extfs_zeroout() is a no-op stub, any zeroing through it would be lost
@@ -445,6 +454,15 @@ int fsck_extfs(photon::fs::IFile *file, const ExtfsFsckOptions &opt) {
         for (dgrp_t g = 0; g < fs->group_desc_count; ++g)
             ext2fs_group_desc_csum_set(fs, g);
         ext2fs_mark_super_dirty(fs);
+    }
+
+    // close 会写回超级块和组描述符，完成之前不能报告修复成功。
+    err = ext2fs_close_free(&fs);
+    if (err) LOG_ERROR_RETURN(EIO, -1, "failed to close the repaired image, err=`", err);
+    // 仅修改 inode 时未必置脏超级块，close 不一定执行 flush。
+    if (!opt.dry_run && file->fdatasync() < 0) {
+        if (!errno) errno = EIO;
+        LOG_ERRNO_RETURN(0, -1, "failed to flush the repaired image");
     }
 
     LOG_INFO("extfs fsck done`: dtime_fixed=`, dtime_cleared=`, uuid_changed=`, journal_uuid_synced=`",

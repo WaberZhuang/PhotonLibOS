@@ -103,7 +103,8 @@ public:
         }
         write = disk_write - write;
         LOG_DEBUG("flush data: `", write);
-        return 0;
+        // 缓存排空之后仍需等待底层同步，并将其失败返回给调用者。
+        return m_file->fdatasync();
     }
 
 private:
@@ -219,6 +220,7 @@ private:
         disk_write += block_size;
         ssize_t ret = m_file->pwrite(buffer + pos(x->buffer_block_id, 0), block_size, pos(x->block_id, 0));
         if (ret != block_size) {
+            if (ret >= 0 || !errno) errno = EIO;
             LOG_ERRNO_RETURN(0, -1, "BufferFile: failed to flush node");
         }
         x->is_dif = false;

@@ -22,6 +22,7 @@ limitations under the License.
 #include <sys/time.h>
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
+#include <ext2fs/ext2fs.h>
 #include <photon/photon.h>
 #include <photon/fs/localfs.h>
 #include <photon/fs/path.h>
@@ -34,6 +35,13 @@ limitations under the License.
 
 #define FILE_SIZE (2 * 1024 * 1024)
 #define IMAGE_SIZE (64UL << 20)
+
+photon::fs::IFile *new_buffer_file(photon::fs::IFile *file);
+namespace photon {
+namespace fs {
+extern io_manager new_io_manager(photon::fs::IFile *file);
+}
+}
 
 void print_stat(const char *path, struct stat *st) {
 /*
@@ -1057,6 +1065,9 @@ public:
     int write_errno = 0;
     bool short_read = false;
     bool short_write = false;
+    bool fail_sync = false;
+    int sync_errno = EIO;
+    std::string events;
     FaultFile(photon::fs::IFile *file) : ForwardFileBase(file) {}
     ssize_t pread(void *buf, size_t count, off_t offset) override {
         if (read_errno) {
@@ -1068,6 +1079,7 @@ public:
         return ret;
     }
     ssize_t pwrite(const void *buf, size_t count, off_t offset) override {
+        events += 'W';
         if (write_errno) {
             errno = write_errno;
             return -1;
@@ -1075,6 +1087,14 @@ public:
         auto ret = m_file->pwrite(buf, count, offset);
         if (short_write && ret > 0) return ret - 1;
         return ret;
+    }
+    int fdatasync() override {
+        events += 'S';
+        if (fail_sync) {
+            errno = sync_errno;
+            return -1;
+        }
+        return m_file->fdatasync();
     }
 };
 
@@ -1164,6 +1184,115 @@ TEST_F(ExtfsIoError, write_failure) {
     EXPECT_EQ(EIO, errno);
 
     fault->short_write = false;
+}
+
+TEST_F(ExtfsIoError, channel_flush_returns_canonical_error) {
+    auto manager = photon::fs::new_io_manager(fault);
+    io_channel channel = nullptr;
+    ASSERT_EQ(0, manager->open("flush-test", IO_FLAG_RW, &channel));
+    DEFER(io_channel_close(channel));
+    fault->events.clear();
+    EXPECT_EQ(0, io_channel_flush(channel));
+    EXPECT_EQ("S", fault->events);
+
+    fault->fail_sync = true;
+    DEFER(fault->fail_sync = false);
+    for (int error : {EIO, ENOSPC, 0}) {
+        SCOPED_TRACE(error);
+        fault->sync_errno = error;
+        fault->events.clear();
+        EXPECT_EQ(error ? error : EIO, io_channel_flush(channel));
+        EXPECT_EQ("S", fault->events);
+    }
+}
+
+// 使用独立的原始文件，直接验证缓存写回与底层同步的顺序。
+class BufferFileFlush : public ::testing::Test {
+protected:
+    const char *path = "/tmp/extfs_buffer_flush_test.img";
+    photon::fs::IFile *image = nullptr;
+    FaultFile *fault = nullptr;
+    photon::fs::IFile *buffered = nullptr;
+
+    void SetUp() override {
+        image = photon::fs::open_localfile_adaptor(path, O_RDWR | O_CREAT | O_TRUNC, 0644, 0);
+        ASSERT_NE(nullptr, image);
+        ASSERT_EQ(0, image->ftruncate(256 << 10));
+        fault = new FaultFile(image);
+        buffered = new_buffer_file(fault);
+        ASSERT_NE(nullptr, buffered);
+    }
+    void TearDown() override {
+        if (fault) {
+            fault->write_errno = 0;
+            fault->short_write = false;
+            fault->fail_sync = false;
+        }
+        delete buffered;
+        delete fault;
+        delete image;
+        ::unlink(path);
+    }
+};
+
+TEST_F(BufferFileFlush, channel_flush_drains_cache_before_sync) {
+    char data[4096];
+    memset(data, 'x', sizeof(data));
+    ASSERT_EQ((ssize_t)sizeof(data), buffered->pwrite(data, sizeof(data), 0));
+    ASSERT_EQ((ssize_t)sizeof(data), buffered->pwrite(data, sizeof(data), 128 << 10));
+    EXPECT_TRUE(fault->events.empty());
+
+    auto manager = photon::fs::new_io_manager(buffered);
+    io_channel channel = nullptr;
+    ASSERT_EQ(0, manager->open("buffer-flush-test", IO_FLAG_RW, &channel));
+    DEFER(io_channel_close(channel));
+    ASSERT_EQ(0, io_channel_flush(channel));
+    EXPECT_EQ("WWS", fault->events);
+    char readback[4096];
+    for (off_t offset : {0, 128 << 10}) {
+        ASSERT_EQ((ssize_t)sizeof(readback), image->pread(readback, sizeof(readback), offset));
+        EXPECT_EQ(0, memcmp(data, readback, sizeof(data)));
+    }
+}
+
+TEST_F(BufferFileFlush, backend_sync_failure_can_be_retried) {
+    char data[4096] = {};
+    ASSERT_EQ((ssize_t)sizeof(data), buffered->pwrite(data, sizeof(data), 0));
+    fault->fail_sync = true;
+    fault->sync_errno = ENOSPC;
+    EXPECT_EQ(-1, buffered->fdatasync());
+    EXPECT_EQ(ENOSPC, errno);
+    EXPECT_EQ("WS", fault->events);
+
+    fault->fail_sync = false;
+    fault->events.clear();
+    EXPECT_EQ(0, buffered->fdatasync());
+    EXPECT_EQ("S", fault->events);
+}
+
+TEST_F(BufferFileFlush, failed_write_keeps_dirty_cache_for_retry) {
+    for (bool short_write : {false, true}) {
+        SCOPED_TRACE(short_write);
+        char data[4096];
+        memset(data, short_write ? 's' : 'e', sizeof(data));
+        ASSERT_EQ((ssize_t)sizeof(data), buffered->pwrite(data, sizeof(data), 0));
+        fault->write_errno = short_write ? 0 : ENOSPC;
+        fault->short_write = short_write;
+        fault->events.clear();
+        errno = 0;
+        EXPECT_EQ(-1, buffered->fdatasync());
+        EXPECT_EQ(short_write ? EIO : ENOSPC, errno);
+        EXPECT_EQ("W", fault->events);
+
+        fault->write_errno = 0;
+        fault->short_write = false;
+        fault->events.clear();
+        ASSERT_EQ(0, buffered->fdatasync());
+        EXPECT_EQ("WS", fault->events);
+        char readback[4096];
+        ASSERT_EQ((ssize_t)sizeof(readback), image->pread(readback, sizeof(readback), 0));
+        EXPECT_EQ(0, memcmp(data, readback, sizeof(data)));
+    }
 }
 
 int main(int argc, char **argv) {
